@@ -380,17 +380,21 @@ void alarmTick() {
   digitalWrite(IoTPins::LED_3, (lv == Level::Normal && !sensorFault) ? HIGH : LOW);   // green: normal
 }
 
+// The press is latched by an interrupt, so it is never missed while loop() is busy (HTTP POSTs, queue replay).
+volatile bool buttonPressed = false;
+volatile uint32_t buttonIsrMs = 0;
+void IRAM_ATTR onButton() {
+  const uint32_t t = millis();
+  if (t - buttonIsrMs > 150) { buttonIsrMs = t; buttonPressed = true; }   // 150 ms debounce
+}
+
 void buttonTick() {
-  static bool prev = true;
-  static uint32_t lastEdge = 0;
-  const bool now = digitalRead(IoTPins::BUTTON_1);   // INPUT_PULLUP: LOW = pressed
-  if (prev && !now && millis() - lastEdge > 80) {
-    lastEdge = millis();
-    muted = !muted && alarmOn;
-    if (muted) muteStart = millis();
-    Serial.println(muted ? "Buzzer muted for up to 10 min." : "Buzzer unmuted.");
-  }
-  prev = now;
+  if (!buttonPressed) return;
+  buttonPressed = false;
+  if (!alarmOn) { Serial.println("Button pressed (alarm is not active)."); return; }
+  muted = !muted;                                  // press once to silence the buzzer, again to bring it back
+  if (muted) muteStart = millis();
+  Serial.println(muted ? "Buzzer muted for up to 10 min." : "Buzzer unmuted.");
 }
 
 // ---------------- Sending ----------------
@@ -540,6 +544,7 @@ void setup() {
   pinMode(IoTPins::LED_2, OUTPUT);
   pinMode(IoTPins::LED_3, OUTPUT);
   pinMode(IoTPins::BUTTON_1, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(IoTPins::BUTTON_1), onButton, FALLING);   // LOW = pressed
 
   // Power-on self test: red, yellow, green, then a short beep, so wiring can be checked by eye and ear.
   ledcSetup(BUZZER_CH, BUZZER_HZ, 8);          // passive buzzer via LEDC tone (works on arduino-esp32 2.x)
