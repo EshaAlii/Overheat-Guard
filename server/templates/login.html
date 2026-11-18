@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Overheat Guard - sign in</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#f8fafc;display:grid;place-items:center;min-height:100vh;margin:0}
+  form{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:28px;width:300px}
+  h1{font-size:18px;margin:0 0 16px;color:#0064a4}
+  input,button{width:100%;box-sizing:border-box;padding:10px;font-size:15px;border-radius:6px;border:1px solid #cbd5e1}
+  button{background:#0064a4;color:#fff;border:0;margin-top:12px;cursor:pointer}
+  .err{color:#b91c1c;font-size:14px;margin-top:10px}
+</style></head><body>
+<form method="post">
+  <h1>Overheat Guard</h1>
+  <input type="password" name="password" placeholder="Dashboard password" autofocus required>
+  <button type="submit">Sign in</button>
+  {% if error %}<div class="err">{{ error }}</div>{% endif %}
+</form></body></html>

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Overheat Guard</title>
+<style>
+  :root{--bg:#f8fafc;--card:#fff;--line:#e2e8f0;--ink:#0f172a;--mute:#64748b;--blue:#0064a4;
+        --ok:#15803d;--warn:#b91c1c;--off:#a16207}
+  @media (prefers-color-scheme:dark){:root{--bg:#0b1220;--card:#111a2c;--line:#243049;--ink:#e5eaf3;--mute:#94a3b8;
+        --blue:#4aa3df;--ok:#4ade80;--warn:#f87171;--off:#facc15}}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+  header{display:flex;justify-content:space-between;align-items:center;padding:14px 20px;background:var(--blue);color:#fff}
+  header h1{font-size:18px;margin:0}
+  header button{background:transparent;color:#fff;border:1px solid #fff8;border-radius:6px;padding:6px 12px;cursor:pointer}
+  main{max-width:960px;margin:0 auto;padding:16px;display:grid;gap:12px}
+  .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px}
+  .label{font-size:12px;color:var(--mute);text-transform:uppercase;letter-spacing:.05em}
+  .big{font-size:48px;font-weight:600;line-height:1.1;margin-top:4px}
+  .pill{display:inline-block;padding:4px 12px;border-radius:999px;font-weight:600;font-size:14px;margin-top:8px;border:1px solid currentColor}
+  .ok{color:var(--ok)}.warn{color:var(--warn)}.off{color:var(--off)}.mute{color:var(--mute)}
+  .mid{font-size:22px;font-weight:600;margin-top:6px}
+  canvas{width:100%;height:280px;display:block}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  td{padding:6px 4px;border-top:1px solid var(--line);vertical-align:top}
+  form.thr{display:flex;gap:8px;margin-top:8px}
+  form.thr input{width:90px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+  form.thr button{padding:8px 14px;border:0;border-radius:6px;background:var(--blue);color:#fff;cursor:pointer}
+  #msg{font-size:13px;margin-top:6px}
+</style></head><body>
+<header><h1>Pet / Empty-Apartment Overheat Guard</h1>
+  <form method="post" action="/logout"><button>Sign out</button></form></header>
+<main>
+  <div class="row">
+    <div class="card"><div class="label">Temperature</div><div class="big" id="temp">--</div>
+      <span class="pill mute" id="status">WAITING FOR DATA</span></div>
+    <div class="card"><div class="label">Alert threshold</div><div class="mid" id="thr">--</div>
+      <form class="thr" id="thrForm"><input id="thrIn" type="number" step="0.5" required>
+        <button type="submit">Set</button></form><div id="msg" class="mute"></div></div>
+    <div class="card"><div class="label">Last seen</div><div class="mid" id="seen">--</div>
+      <div class="mute" id="meta" style="font-size:13px;margin-top:6px"></div></div>
+  </div>
+  <div class="card"><div class="label">Last 24 hours</div><canvas id="chart"></canvas></div>
+  <div class="card"><div class="label">Alert history</div>
+    <table id="alerts"><tr><td class="mute">No alerts yet.</td></tr></table></div>
+</main>
+<script>
+const CSRF = {{ csrf|tojson }};
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+let state = null, series = null;
+
+function ago(s){ if(s<90) return Math.round(s)+" s ago"; if(s<5400) return Math.round(s/60)+" min ago"; return (s/3600).toFixed(1)+" h ago"; }
+
+async function getJSON(u){ const r = await fetch(u); if(r.status===401){ location.href="/login"; return null; } return r.json(); }
+
+async function refresh(){
+  try{
+    state = await getJSON("/api/state"); if(!state) return;
+    $("thr").textContent = state.threshold_c.toFixed(1)+" °C";
+    if(document.activeElement !== $("thrIn")) $("thrIn").value = state.threshold_c;
+    $("thrIn").min = state.threshold_min; $("thrIn").max = state.threshold_max;
+    const st = $("status");
+    if(!state.has_data){ $("temp").textContent="--"; st.textContent="WAITING FOR DATA"; st.className="pill mute"; }
+    else{
+      $("temp").textContent = state.temp_c.toFixed(1)+" °C";
+      $("seen").textContent = ago(state.last_seen_age_s);
+      $("meta").textContent = "Device "+state.device_id+" · seq "+state.seq+" · "+state.count_24h+" readings in 24 h";
+      if(!state.online){ st.textContent="OFFLINE"; st.className="pill off"; }
+      else if(state.alert){ st.textContent="OVERHEAT"; st.className="pill warn"; }
+      else if(state.temp_c >= state.threshold_c - 2){ st.textContent="WARNING"; st.className="pill off"; }
+      else { st.textContent="NORMAL"; st.className="pill ok"; }
+    }
+    series = await getJSON("/api/readings?hours=24"); drawChart();
+    const a = await getJSON("/api/alerts");
+    if(a && a.alerts.length){
+      $("alerts").innerHTML = a.alerts.map(x=>"<tr><td class='mute' style='white-space:nowrap'>"+new Date(x.at*1000).toLocaleString()
+        +"</td><td><b>"+x.kind+"</b></td><td>"+x.message.replace(/</g,"&lt;")+"</td></tr>").join("");
+    }
+  }catch(e){ console.error(e); }
+}
+
+function drawChart(){
+  const c = $("chart"), dpr = window.devicePixelRatio||1;
+  const w = c.clientWidth, h = c.clientHeight; c.width = w*dpr; c.height = h*dpr;
+  const g = c.getContext("2d"); g.scale(dpr,dpr); g.clearRect(0,0,w,h);
+  const L=44,R=12,T=10,B=26, pw=w-L-R, ph=h-T-B;
+  const pts = series ? series.points : [];
+  const t1 = series ? series.to_epoch : Date.now()/1000, t0 = t1-86400;
+  const thr = state ? state.threshold_c : 30;
+  let lo = thr-8, hi = thr+4;
+  pts.forEach(p=>{ lo=Math.min(lo,p[1]-1); hi=Math.max(hi,p[1]+1); });
+  lo=Math.floor(lo); hi=Math.ceil(hi);
+  const X=t=>L+(t-t0)/86400*pw, Y=v=>T+(hi-v)/(hi-lo)*ph;
+  g.font="12px system-ui"; g.fillStyle=css("--mute"); g.strokeStyle=css("--line"); g.lineWidth=1;
+  const step = Math.max(1, Math.round((hi-lo)/5));
+  for(let v=lo; v<=hi; v+=step){ g.beginPath(); g.moveTo(L,Y(v)); g.lineTo(L+pw,Y(v)); g.stroke(); g.textAlign="right"; g.fillText(v+"°",L-6,Y(v)+4); }
+  g.textAlign="center";
+  for(let i=0;i<=6;i++){ const t=t0+i*14400; g.fillText(new Date(t*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}),X(t),h-8); }
+  g.setLineDash([6,4]); g.strokeStyle=css("--warn"); g.beginPath(); g.moveTo(L,Y(thr)); g.lineTo(L+pw,Y(thr)); g.stroke(); g.setLineDash([]);
+  g.fillStyle=css("--warn"); g.textAlign="left"; g.fillText("limit "+thr.toFixed(1)+"°",L+4,Y(thr)-4);
+  if(!pts.length){ g.fillStyle=css("--mute"); g.textAlign="center"; g.fillText("No readings in the last 24 hours",L+pw/2,T+ph/2); return; }
+  g.strokeStyle=css("--blue"); g.lineWidth=2; g.beginPath();
+  let prev=null;
+  pts.forEach(p=>{ const x=X(p[0]), y=Y(p[1]);
+    if(prev===null || p[0]-prev>600){ g.moveTo(x,y); } else { g.lineTo(x,y); } prev=p[0]; });   // gap > 10 min: break the line
+  g.stroke();
+  pts.forEach(p=>{ if(p[2]){ g.fillStyle=css("--warn"); g.beginPath(); g.arc(X(p[0]),Y(p[1]),3,0,6.3); g.fill(); } });
+}
+
+$("thrForm").addEventListener("submit", async e=>{
+  e.preventDefault();
+  const r = await fetch("/api/threshold",{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":CSRF},
+    body:JSON.stringify({threshold_c:parseFloat($("thrIn").value)})});
+  const j = await r.json();
+  $("msg").textContent = r.ok ? "Saved. The device picks it up on its next report (within about 30 s)." : (j.error||"Error");
+  $("msg").className = r.ok ? "ok" : "warn"; refresh();
+});
+window.addEventListener("resize", drawChart);
+refresh(); setInterval(refresh, 5000);
+</script></body></html>

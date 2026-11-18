@@ -1,0 +1,12 @@
+.pio/
+.vscode/
+__pycache__/
+*.pyc
+server/devices.json
+server/guard.db*
+server/*.pem
+firmware/include/server_ca.h
+.env
+.DS_Store
+.venv/
+venv/

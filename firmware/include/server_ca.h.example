@@ -1,0 +1,11 @@
+// To authenticate the server over HTTPS (recommended outside the lab):
+//   1. Copy this file to server_ca.h (same folder).
+//   2. Paste the PEM of the CA that signed your server certificate between the quotes below.
+//   3. Use an https:// server URL when provisioning.
+// Without server_ca.h the firmware still encrypts but does NOT verify the server (setInsecure()).
+#pragma once
+static const char SERVER_CA_PEM[] = R"PEM(
+-----BEGIN CERTIFICATE-----
+PASTE YOUR CA CERTIFICATE HERE
+-----END CERTIFICATE-----
+)PEM";
