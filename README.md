@@ -46,10 +46,10 @@ Serial commands: `HELP`, `STATUS`, `OFFSET <c>` (calibration vs a reference ther
    from your phone first; it must say `ok`. Allow Python through the laptop firewall if asked.
 2. Power the ESP32. `STATUS` in the Serial Monitor should show Wi-Fi up, **time synced** (NTP, UDP 123; the
    device will not send until the clock is valid) and `sent ok` counting up.
-3. Dashboard shows the real temperature within about 30 s, Last seen counting, status NORMAL.
+3. Dashboard shows the real temperature within about 3 s, Last seen counting, status NORMAL.
 4. Show the end-to-end change: warm the BMP280 with your fingers (value rises on the OLED and dashboard).
 5. Optional, to show the decision logic: set the threshold on the dashboard just below room temperature.
-   Within ~30 s the device picks it up, buzzer + red LED + OLED "OVERHEAT!" start, and the dashboard shows
+   Within ~30 s the device picks it up; buzzer + red LED + OLED "DANGER!" start (yellow = WARNING within 2 C of the limit, green = NORMAL), and the dashboard shows
    OVERHEAT. Set it back to 30 afterwards. Button 1 mutes the buzzer.
 6. Do not use `tools/simulate_device.py` for the check. It is for testing the server without hardware.
 
@@ -72,7 +72,7 @@ python3 tools/simulate_device.py --secret <hex> --wrong-key        # expect 401
   carrying the threshold is signed too, so the device ignores a forged threshold.
 - **Replay/reboots:** `seq` is reserved in NVS in blocks of 50, so a reboot never reuses a number.
   `FORGET` keeps the counter.
-- **Offline:** unsent readings are queued in LittleFS (max about 36 h) and replayed in order; the server
+- **Offline:** unsent readings are queued in LittleFS (max about 12 h) and replayed in order; the server
   de-duplicates by `seq`. When the queue is full, new readings are dropped and counted (`STATUS`).
 - **Alerts:** hysteresis (clears 2 C below the limit), 15 min re-notify, push if silent for 5 min.
 - **Auth:** dashboard login with lockout after 5 failures; threshold changes need a CSRF token.

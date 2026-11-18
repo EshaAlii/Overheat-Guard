@@ -7,8 +7,10 @@
 //                       +--LittleFS queue: readings that could not be sent are replayed in order.
 //
 // Behaviour
-//   - Sample every 10 s. Alarm turns ON at temp >= threshold and OFF below threshold - 2 C.
-//   - Every 30 s send one signed reading. The server's signed reply carries the user-set threshold.
+//   - Sample every 2 s. Alarm (DANGER) turns ON at temp >= threshold and OFF below threshold - 2 C.
+//   - LEDs: green = NORMAL, yellow = WARNING (within 2 C of the limit), red + buzzer = DANGER.
+//   - Every 3 s (and immediately when the alarm changes) send one signed reading. The server's signed
+//     reply carries the user-set threshold, so a change on the dashboard shows on the OLED within ~3 s.
 //   - BUTTON_1 mutes / unmutes the buzzer (10 min max). The alarm itself keeps running.
 //   - Secrets (Wi-Fi password, device secret) live in NVS flash, typed once over Serial. Never in code.
 //
@@ -39,8 +41,9 @@
 #define TEAM_ID "T12"
 
 // ---------------- Tunables ----------------
-constexpr uint32_t SAMPLE_MS      = 10000;     // sensor read + alarm decision
-constexpr uint32_t SEND_MS        = 30000;     // one signed reading to the server
+constexpr uint32_t SAMPLE_MS      = 2000;      // sensor read + alarm decision (OLED refresh rate)
+constexpr uint32_t SEND_MS        = 3000;      // one signed reading to the server; its reply carries the threshold, so a dashboard change reaches the OLED within this
+constexpr uint32_t QUEUE_EVERY_MS = 10000;     // while offline, buffer at most one reading per this (keeps ~12 h of history)
 constexpr float    THRESH_DEFAULT = 30.0f;     // deg C, until the server tells us otherwise
 constexpr float    THRESH_MIN     = 15.0f;
 constexpr float    THRESH_MAX     = 50.0f;
@@ -49,11 +52,13 @@ constexpr uint32_t MUTE_MS        = 10UL * 60UL * 1000UL;
 constexpr uint32_t WIFI_RETRY_MS  = 20000;
 constexpr uint32_t WIFI_REBOOT_MS = 15UL * 60UL * 1000UL;  // last-resort recovery if Wi-Fi never returns
 constexpr uint32_t HTTP_TIMEOUT_MS = 4000;
-constexpr uint32_t SERVER_OK_WINDOW_MS = 120000;           // "Srv ok" on the OLED if a POST succeeded recently
-constexpr size_t   QUEUE_MAX_BYTES = 1000000;              // ~36 h of readings at 30 s (about 230 B each)
+constexpr uint32_t SERVER_OK_WINDOW_MS = 60000;            // "Srv ok" on the OLED if a POST succeeded recently
+constexpr size_t   QUEUE_MAX_BYTES = 1000000;              // ~12 h of readings at 10 s (about 230 B each)
 constexpr uint32_t SEQ_BLOCK      = 50;        // sequence numbers reserved in NVS per flash write
 constexpr const char* QUEUE_PATH  = "/queue.jsonl";
 constexpr const char* NVS_NS      = "guard";
+constexpr uint8_t  BUZZER_CH      = 0;         // LEDC channel for the passive buzzer
+constexpr uint16_t BUZZER_HZ      = 2000;
 
 // ---------------- State ----------------
 struct Config { String ssid, pass, url, dev, key; } cfg;
@@ -65,7 +70,7 @@ float thresholdC = THRESH_DEFAULT;
 float tempOffsetC = 0.0f;       // calibration vs a reference thermometer (OFFSET command)
 float tempC = NAN;
 bool  haveTemp = false, sensorFault = false;
-bool  alarmOn = false, muted = false;
+bool  alarmOn = false, muted = false, forceSend = false;
 uint32_t muteStart = 0;
 
 uint32_t seqNo = 0, seqReserved = 0;
@@ -219,6 +224,8 @@ int postReading(const String& json, String& body) {
   return sendPost(http, json, body);
 }
 
+void evaluateAlarm();
+
 void applyServerThreshold(const JsonDocument& doc, uint32_t seq) {
   if (!doc["threshold_c"].is<float>() || !doc["sig"].is<const char*>()) return;
   const float thr = doc["threshold_c"].as<float>();
@@ -234,6 +241,15 @@ void applyServerThreshold(const JsonDocument& doc, uint32_t seq) {
   prefs.putFloat("thr", thr);
   prefs.end();
   Serial.printf("Threshold updated from server: %.1f C\n", thr);
+  // Re-decide NORMAL/WARNING/DANGER now so LEDs, buzzer and OLED follow the new limit at once.
+  // Raising the limit above the current temperature ends the alarm immediately (the 2 C hysteresis only
+  // applies to normal temperature wobble, not to a deliberate limit change).
+  if (alarmOn && haveTemp && tempC < thresholdC) {
+    alarmOn = false; muted = false; forceSend = true;
+    Serial.printf("Alarm cleared by new limit: %.2f C < %.1f C\n", tempC, thresholdC);
+  } else {
+    evaluateAlarm();
+  }
 }
 
 // Send one already-signed JSON line. Retry = try again later; Sent/Dropped = move on.
@@ -310,6 +326,14 @@ void drainTick() {
 }
 
 // ---------------- Sensing + alarm ----------------
+enum class Level { Normal, Warning, Danger };
+// DANGER = alarm latched (>= limit, stays until limit - 2 C). WARNING = within 2 C of the limit (matches the dashboard).
+Level currentLevel() {
+  if (alarmOn) return Level::Danger;
+  if (haveTemp && tempC >= thresholdC - HYST_C) return Level::Warning;
+  return Level::Normal;
+}
+
 void sampleTick() {
   static uint32_t last = 0;
   static bool sampled = false;
@@ -326,12 +350,18 @@ void sampleTick() {
   sensorFault = false;
   tempC = t + tempOffsetC;
   haveTemp = true;
+  evaluateAlarm();
+}
 
+void evaluateAlarm() {
+  if (!haveTemp) return;
   if (!alarmOn && tempC >= thresholdC) {
     alarmOn = true; muted = false;
+    forceSend = true;
     Serial.printf("ALARM ON: %.2f C >= %.1f C\n", tempC, thresholdC);
   } else if (alarmOn && tempC < thresholdC - HYST_C) {
     alarmOn = false; muted = false;
+    forceSend = true;
     Serial.printf("Alarm cleared: %.2f C\n", tempC);
   }
 }
@@ -342,13 +372,12 @@ void alarmTick() {
   const bool want = alarmOn && !muted && ((millis() / 400) % 2 == 0);   // 400 ms on / 400 ms off
   if (want != buzzing) {
     buzzing = want;
-    if (want) tone(IoTPins::BUZZER, 2000); else noTone(IoTPins::BUZZER);
+    ledcWriteTone(BUZZER_CH, want ? BUZZER_HZ : 0);
   }
-  const bool wifiUp = WiFi.status() == WL_CONNECTED;
-  const bool srvOk = everServerOk && millis() - lastServerOkMs < SERVER_OK_WINDOW_MS;
-  digitalWrite(IoTPins::LED_1, alarmOn || sensorFault ? HIGH : LOW);                 // red
-  digitalWrite(IoTPins::LED_2, (!wifiUp || !srvOk || queuePending) ? HIGH : LOW);    // yellow: link trouble
-  digitalWrite(IoTPins::LED_3, (!alarmOn && !sensorFault && wifiUp && srvOk) ? HIGH : LOW);   // green
+  const Level lv = currentLevel();
+  digitalWrite(IoTPins::LED_1, (lv == Level::Danger || sensorFault) ? HIGH : LOW);    // red: danger (or sensor error)
+  digitalWrite(IoTPins::LED_2, (lv == Level::Warning && !sensorFault) ? HIGH : LOW);  // yellow: warning
+  digitalWrite(IoTPins::LED_3, (lv == Level::Normal && !sensorFault) ? HIGH : LOW);   // green: normal
 }
 
 void buttonTick() {
@@ -368,9 +397,9 @@ void buttonTick() {
 void sendTick() {
   static uint32_t last = 0;
   static bool sent = false;
-  if (sent && millis() - last < SEND_MS) return;
+  if (sent && !forceSend && millis() - last < SEND_MS) return;
   if (!haveTemp || !timeValid()) return;          // need a real reading and a real clock
-  sent = true; last = millis();
+  sent = true; last = millis(); forceSend = false;
 
   Reading r;
   r.seq = nextSeq();
@@ -385,6 +414,9 @@ void sendTick() {
   if (!queuePending && WiFi.status() == WL_CONNECTED) {
     if (deliver(buildJson(r, false), r.seq) != Result::Retry) return;
   }
+  static uint32_t lastQueued = 0;
+  if (lastQueued && millis() - lastQueued < QUEUE_EVERY_MS) return;   // offline: thin out to one per 10 s
+  lastQueued = millis();
   enqueue(r);   // anything older is still waiting, or the send failed: keep order via the queue
 }
 
@@ -437,7 +469,8 @@ void drawDisplay() {
   d.setTextColor(invert ? SSD1306_BLACK : SSD1306_WHITE);
   d.setCursor(2, 2);
   if (sensorFault)    d.print("SENSOR ERROR");
-  else if (alarmOn)   d.print(muted ? "OVERHEAT (muted)" : "OVERHEAT!");
+  else if (alarmOn)   d.print(muted ? "DANGER (muted)" : "DANGER!");
+  else if (currentLevel() == Level::Warning) d.print("WARNING");
   else                d.print("Normal");
   d.setCursor(100, 2); d.print(TEAM_ID);
 
@@ -506,8 +539,15 @@ void setup() {
   pinMode(IoTPins::LED_1, OUTPUT);
   pinMode(IoTPins::LED_2, OUTPUT);
   pinMode(IoTPins::LED_3, OUTPUT);
-  pinMode(IoTPins::BUZZER, OUTPUT);
   pinMode(IoTPins::BUTTON_1, INPUT_PULLUP);
+
+  // Power-on self test: red, yellow, green, then a short beep, so wiring can be checked by eye and ear.
+  ledcSetup(BUZZER_CH, BUZZER_HZ, 8);          // passive buzzer via LEDC tone (works on arduino-esp32 2.x)
+  ledcAttachPin(IoTPins::BUZZER, BUZZER_CH);
+  ledcWriteTone(BUZZER_CH, 0);
+  const uint8_t selfTest[3] = {IoTPins::LED_1, IoTPins::LED_2, IoTPins::LED_3};   // red, yellow, green
+  for (uint8_t pin : selfTest) { digitalWrite(pin, HIGH); delay(250); digitalWrite(pin, LOW); }
+  ledcWriteTone(BUZZER_CH, BUZZER_HZ); delay(200); ledcWriteTone(BUZZER_CH, 0);
 
   iotStartSerial("Overheat Guard");
   iotInitI2C();
