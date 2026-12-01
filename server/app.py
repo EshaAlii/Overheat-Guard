@@ -444,7 +444,6 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
     return app
 
 
-# Test comment
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="0.0.0.0")
