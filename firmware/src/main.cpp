@@ -8,13 +8,16 @@
 //
 // Behaviour
 //   - Sample every 2 s. Alarm (DANGER) turns ON at temp >= threshold and OFF below threshold - 2 C.
+//   - Crossing the threshold beeps the buzzer for ~6 s (BUZZ_BURST_MS), then it stops; the red LED and
+//     OLED "DANGER!" stay on, and the server sends a phone push (ntfy).
 //   - LEDs: green = NORMAL, yellow = WARNING (within 2 C of the limit), red + buzzer = DANGER.
 //   - Every 3 s (and immediately when the alarm changes) send one signed reading. The server's signed
 //     reply carries the user-set threshold, so a change on the dashboard shows on the OLED within ~3 s.
-//   - BUTTON_1 mutes / unmutes the buzzer (10 min max). The alarm itself keeps running.
+//   - BUTTON_1 silences the buzzer during that beep. The alarm itself keeps running.
 //   - Secrets (Wi-Fi password, device secret) live in NVS flash, typed once over Serial. Never in code.
 //
 // Serial: at startup type PROVISION or FORGET within 3 s. While running: HELP STATUS OFFSET <c> PROVISION FORGET
+// PROVISION, FORGET and OFFSET only work when BUTTON_1 is held while the board powers on.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -49,6 +52,8 @@ constexpr float    THRESH_MIN     = 15.0f;
 constexpr float    THRESH_MAX     = 50.0f;
 constexpr float    HYST_C         = 2.0f;      // alarm clears this far below the threshold
 constexpr uint32_t MUTE_MS        = 10UL * 60UL * 1000UL;
+constexpr uint32_t BUZZ_BURST_MS  = 6000;      // buzzer beeps this long when the threshold is crossed, then stops
+                                               // (red LED + OLED "DANGER!" stay on; the phone push is the lasting alert)
 constexpr uint32_t WIFI_RETRY_MS  = 20000;
 constexpr uint32_t WIFI_REBOOT_MS = 15UL * 60UL * 1000UL;  // last-resort recovery if Wi-Fi never returns
 constexpr uint32_t HTTP_TIMEOUT_MS = 4000;
@@ -65,6 +70,7 @@ struct Config { String ssid, pass, url, dev, key; } cfg;
 Preferences prefs;
 Adafruit_BMP280 bmp(&Wire);
 bool bmpOk = false, displayOk = false;
+bool privilegedConsoleUnlocked = false;   // true only if BUTTON_1 was held at power-on (set in setup())
 
 float thresholdC = THRESH_DEFAULT;
 float tempOffsetC = 0.0f;       // calibration vs a reference thermometer (OFFSET command)
@@ -72,6 +78,7 @@ float tempC = NAN;
 bool  haveTemp = false, sensorFault = false;
 bool  alarmOn = false, muted = false, forceSend = false;
 uint32_t muteStart = 0;
+uint32_t alarmStartMs = 0;      // when the alarm last turned on (start of the buzzer burst)
 
 uint32_t seqNo = 0, seqReserved = 0;
 uint32_t qOffset = 0;           // bytes of the queue file already delivered
@@ -88,6 +95,23 @@ enum class Result { Sent, Dropped, Retry };
 
 // ---------------- Helpers ----------------
 bool timeValid() { return time(nullptr) > 1700000000; }
+
+bool secureStringEqual(const String& a, const String& b) {
+  if (a.length() != b.length()) return false;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < a.length(); ++i) diff |= (uint8_t)a[i] ^ (uint8_t)b[i];
+  return diff == 0;
+}
+
+bool validDeviceId(const String& id) {
+  if (id.length() < 1 || id.length() > 32) return false;
+  for (size_t i = 0; i < id.length(); ++i) {
+    const char c = id[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+  }
+  return true;
+}
 
 String hmacB64(const String& key, const String& msg) {
   uint8_t mac[32];
@@ -131,6 +155,9 @@ uint32_t nextSeq() {
 }
 
 // ---------------- Credentials (NVS) ----------------
+bool validDeviceId(const String& id);
+bool allowedServerUrl(const String& u);
+
 bool loadConfig() {
   prefs.begin(NVS_NS, false);
   cfg.ssid = prefs.getString("ssid", "");
@@ -145,7 +172,7 @@ bool loadConfig() {
   prefs.end();
   seqNo = seqReserved;
   if (thresholdC < THRESH_MIN || thresholdC > THRESH_MAX) thresholdC = THRESH_DEFAULT;
-  return cfg.ssid.length() && cfg.url.length() && cfg.dev.length() && cfg.key.length();
+  return cfg.ssid.length() && allowedServerUrl(cfg.url) && validDeviceId(cfg.dev) && cfg.key.length();
 }
 
 void saveConfig() {
@@ -158,13 +185,21 @@ void saveConfig() {
   prefs.end();
 }
 
-// FORGET erases credentials only. The sequence counter is kept so the server never sees it go backwards.
+// FORGET wipes everything this kit learned about its user: credentials, calibration offset, threshold,
+// and the offline queue (readings that were never sent). Only the sequence counter is kept, so
+// the server never sees it go backwards.
 void forgetCredentials() {
   prefs.begin(NVS_NS, false);
   prefs.remove("ssid"); prefs.remove("pass"); prefs.remove("url"); prefs.remove("dev"); prefs.remove("key");
+  prefs.remove("off"); prefs.remove("qoff"); prefs.remove("thr");
   prefs.end();
   cfg = Config();
-  Serial.println("Credentials erased from NVS.");
+  tempOffsetC = 0.0f;
+  thresholdC = THRESH_DEFAULT;
+  if (LittleFS.exists(QUEUE_PATH)) LittleFS.remove(QUEUE_PATH);
+  qOffset = 0;
+  queuePending = false;
+  Serial.println("Credentials, calibration offset and offline queue erased.");
 }
 
 void printConfig() {
@@ -177,19 +212,59 @@ void printConfig() {
 
 String cleanUrl(String u) {
   u.trim();
-  if (!u.startsWith("http://") && !u.startsWith("https://")) u = "http://" + u;
+  // HTTPS is the default. Plain HTTP is permitted only to private/local hosts for
+  // classroom LAN testing; never send device credentials to a public HTTP server.
+  if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://" + u;
   while (u.endsWith("/")) u.remove(u.length() - 1);
   return u;
 }
 
+bool allowedServerUrl(const String& u) {
+  if (u.startsWith("https://")) return u.length() > 8;
+  if (!u.startsWith("http://")) return false;
+  String host = u.substring(7);
+  int slash = host.indexOf('/');
+  if (slash >= 0) host = host.substring(0, slash);
+  int colon = host.indexOf(':');
+  if (colon >= 0) host = host.substring(0, colon);
+  host.toLowerCase();
+  if (host == "localhost") return true;
+  if (host.startsWith("127.") || host.startsWith("10.") || host.startsWith("192.168.")) return true;
+  if (host.startsWith("172.")) {
+    int dot = host.indexOf('.', 4);
+    if (dot > 4) {
+      int second = host.substring(4, dot).toInt();
+      if (second >= 16 && second <= 31) return true;
+    }
+  }
+  return false;
+}
+
+// The Serial Monitor does not echo (monitor_echo = no), so show each answer here instead,
+// masking secrets so they never appear on screen.
+String ask(const char* prompt, bool secret = false) {
+  Serial.print(prompt);
+  Serial.print(" ");
+  String v = iotReadLine(0);
+  Serial.println(secret ? iotMasked(v) : v);
+  return v;
+}
+
 void runProvisioning() {
   Serial.println("\n=== Provisioning === (values are stored in NVS flash, never in source code)");
-  do { cfg.ssid = iotAsk("Wi-Fi SSID (2.4 GHz):"); } while (cfg.ssid.length() == 0);
-  cfg.pass = iotAsk("Wi-Fi password (empty for open network):");
-  do { cfg.url = cleanUrl(iotAsk("Server URL, e.g. http://192.168.1.50:5000 :")); } while (cfg.url.length() < 10);
-  cfg.dev = iotAsk("Device ID [guard-01]:");
+  do { cfg.ssid = ask("Wi-Fi SSID (2.4 GHz):"); } while (cfg.ssid.length() == 0);
+  cfg.pass = ask("Wi-Fi password (empty for open network):", true);
+  do {
+    cfg.url = cleanUrl(ask("Server URL (HTTPS preferred; private LAN HTTP allowed, e.g. http://192.168.1.50:5050):"));
+    if (!allowedServerUrl(cfg.url)) Serial.println("Use HTTPS, or HTTP only to localhost/private LAN.");
+  } while (!allowedServerUrl(cfg.url));
+  cfg.dev = ask("Device ID [guard-01]:");
   if (cfg.dev.length() == 0) cfg.dev = "guard-01";
-  do { cfg.key = iotAsk("Device secret (from setup_device.py):"); } while (cfg.key.length() < 16);
+  while (!validDeviceId(cfg.dev)) {
+    Serial.println("Device ID must be 1-32 letters, digits, '-' or '_'.");
+    cfg.dev = ask("Device ID:");
+  }
+  do { cfg.key = ask("Device secret (from setup_device.py):", true); } while (cfg.key.length() < 16);
   saveConfig();
   Serial.println("Saved:");
   printConfig();
@@ -212,12 +287,17 @@ int postReading(const String& json, String& body) {
   if (cfg.url.startsWith("https://")) {
     WiFiClientSecure tls;
 #ifdef HAVE_SERVER_CA
-    tls.setCACert(SERVER_CA_PEM);          // pinned CA (copy include/server_ca.h.example)
+    tls.setCACert(SERVER_CA_PEM);          // authenticate the server using the configured CA
 #else
-    tls.setInsecure();                      // encrypted but NOT authenticated; the HMAC still protects the data
+    Serial.println("HTTPS refused: add firmware/include/server_ca.h with SERVER_CA_PEM.");
+    return -1;                              // never silently disable certificate verification
 #endif
     http.begin(tls, url);
     return sendPost(http, json, body);
+  }
+  if (!allowedServerUrl(cfg.url)) {
+    Serial.println("HTTP refused: plaintext is allowed only for localhost/private LAN testing.");
+    return -1;
   }
   WiFiClient plain;
   http.begin(plain, url);
@@ -231,7 +311,7 @@ void applyServerThreshold(const JsonDocument& doc, uint32_t seq) {
   const float thr = doc["threshold_c"].as<float>();
   char m[80];
   snprintf(m, sizeof m, "%s|%lu|%.1f", cfg.dev.c_str(), (unsigned long)seq, (double)thr);
-  if (hmacB64(cfg.key, String(m)) != String(doc["sig"].as<const char*>())) {
+  if (!secureStringEqual(hmacB64(cfg.key, String(m)), String(doc["sig"].as<const char*>()))) {
     Serial.println("Server reply signature INVALID: ignoring threshold.");
     return;
   }
@@ -357,7 +437,8 @@ void evaluateAlarm() {
   if (!haveTemp) return;
   if (!alarmOn && tempC >= thresholdC) {
     alarmOn = true; muted = false;
-    forceSend = true;
+    alarmStartMs = millis();      // starts the BUZZ_BURST_MS beep
+    forceSend = true;             // tell the server right away, so the phone push goes out within seconds
     Serial.printf("ALARM ON: %.2f C >= %.1f C\n", tempC, thresholdC);
   } else if (alarmOn && tempC < thresholdC - HYST_C) {
     alarmOn = false; muted = false;
@@ -369,7 +450,8 @@ void evaluateAlarm() {
 void alarmTick() {
   static bool buzzing = false;
   if (muted && millis() - muteStart >= MUTE_MS) muted = false;
-  const bool want = alarmOn && !muted && ((millis() / 400) % 2 == 0);   // 400 ms on / 400 ms off
+  const bool inBurst = alarmOn && millis() - alarmStartMs < BUZZ_BURST_MS;   // only the first few seconds
+  const bool want = inBurst && !muted && ((millis() / 400) % 2 == 0);       // 400 ms on / 400 ms off
   if (want != buzzing) {
     buzzing = want;
     ledcWriteTone(BUZZER_CH, want ? BUZZER_HZ : 0);
@@ -392,6 +474,7 @@ void buttonTick() {
   if (!buttonPressed) return;
   buttonPressed = false;
   if (!alarmOn) { Serial.println("Button pressed (alarm is not active)."); return; }
+  if (millis() - alarmStartMs >= BUZZ_BURST_MS) { Serial.println("Button pressed (buzzer already finished)."); return; }
   muted = !muted;                                  // press once to silence the buzzer, again to bring it back
   if (muted) muteStart = millis();
   Serial.println(muted ? "Buzzer muted for up to 10 min." : "Buzzer unmuted.");
@@ -509,17 +592,41 @@ void printStatus() {
 void handleCommand(String line) {
   line.trim();
   if (line.length() == 0) return;
+  Serial.print("> "); Serial.println(line);   // echo (the monitor does not); commands carry no secrets
   String up = line; up.toUpperCase();
   if (up == "HELP") { Serial.println("Commands: HELP | STATUS | OFFSET <c> | PROVISION | FORGET"); return; }
   if (up == "STATUS") { printStatus(); return; }
   if (up.startsWith("OFFSET ")) {
-    tempOffsetC = constrain(line.substring(7).toFloat(), -10.0f, 10.0f);
+    if (!privilegedConsoleUnlocked) {
+      Serial.println("LOCKED: hold BUTTON_1 while powering on to enable calibration/provisioning commands.");
+      return;
+    }
+    String value = line.substring(7);
+    value.trim();
+    if (value.length() == 0) { Serial.println("Usage: OFFSET <c>"); return; }
+    char* end = nullptr;
+    const float parsed = strtof(value.c_str(), &end);
+    if (end == value.c_str() || *end != '\0' || !isfinite(parsed) || parsed < -10.0f || parsed > 10.0f) {
+      Serial.println("OFFSET must be a number from -10 to 10 C.");
+      return;
+    }
+    tempOffsetC = parsed;
     prefs.begin(NVS_NS, false); prefs.putFloat("off", tempOffsetC); prefs.end();
     Serial.printf("Calibration offset set to %+.2f C\n", tempOffsetC);
     return;
   }
-  if (up == "FORGET") { forgetCredentials(); Serial.println("Rebooting..."); delay(200); ESP.restart(); return; }
+  if (up == "FORGET") {
+    if (!privilegedConsoleUnlocked) {
+      Serial.println("LOCKED: hold BUTTON_1 while powering on to enable privileged commands.");
+      return;
+    }
+    forgetCredentials(); Serial.println("Rebooting..."); delay(200); ESP.restart(); return;
+  }
   if (up == "PROVISION") {
+    if (!privilegedConsoleUnlocked) {
+      Serial.println("LOCKED: hold BUTTON_1 while powering on to enable privileged commands.");
+      return;
+    }
     esp_task_wdt_delete(NULL);   // typing can take longer than the watchdog timeout
     runProvisioning();
     Serial.println("Rebooting..."); delay(200); ESP.restart();
@@ -544,6 +651,7 @@ void setup() {
   pinMode(IoTPins::LED_2, OUTPUT);
   pinMode(IoTPins::LED_3, OUTPUT);
   pinMode(IoTPins::BUTTON_1, INPUT_PULLUP);
+  privilegedConsoleUnlocked = (digitalRead(IoTPins::BUTTON_1) == LOW);
   attachInterrupt(digitalPinToInterrupt(IoTPins::BUTTON_1), onButton, FALLING);   // LOW = pressed
 
   // Power-on self test: red, yellow, green, then a short beep, so wiring can be checked by eye and ear.
@@ -555,6 +663,9 @@ void setup() {
   ledcWriteTone(BUZZER_CH, BUZZER_HZ); delay(200); ledcWriteTone(BUZZER_CH, 0);
 
   iotStartSerial("Overheat Guard");
+  Serial.println(privilegedConsoleUnlocked
+    ? "Privileged console unlocked for this boot (button held)."
+    : "Privileged console locked (hold BUTTON_1 during power-on to unlock).");
   iotInitI2C();
   iotInitSPI();
   displayOk = iotInitDisplay();
@@ -568,19 +679,24 @@ void setup() {
   if (displayOk) iotDisplayLines("Overheat Guard " TEAM_ID, "PROVISION/FORGET?", "(3 s, Serial)");
   String cmd = iotReadLine(3000);
   cmd.toUpperCase();
-  if (cmd == "FORGET") forgetCredentials();
+  if (cmd.length()) { Serial.print("> "); Serial.println(cmd); }
+  if (cmd == "FORGET" && privilegedConsoleUnlocked) forgetCredentials();
+  else if (cmd == "FORGET") Serial.println("FORGET ignored: hold BUTTON_1 during power-on.");
 
   bool haveCfg = loadConfig();
-  if (cmd == "PROVISION") {
+  if (cmd == "PROVISION" && privilegedConsoleUnlocked) {
     if (displayOk) iotDisplayLines("Provisioning:", "use Serial Monitor");
     runProvisioning();
     haveCfg = loadConfig();
+  } else if (cmd == "PROVISION") {
+    Serial.println("PROVISION ignored: hold BUTTON_1 during power-on.");
   }
   if (haveCfg) {
     Serial.println("Credentials loaded from NVS:");
     printConfig();
   } else {
-    Serial.println("No credentials: running LOCAL-ONLY (alarm works, nothing is sent). Type PROVISION to set up.");
+    Serial.println("No credentials: running LOCAL-ONLY (alarm works, nothing is sent). "
+                   "Hold BUTTON_1 at power-on and type PROVISION to set up.");
   }
   if (LittleFS.exists(QUEUE_PATH)) {
     File f = LittleFS.open(QUEUE_PATH, FILE_READ);
