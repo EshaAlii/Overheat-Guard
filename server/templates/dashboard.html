@@ -44,7 +44,7 @@
   <div class="card"><div class="label">Alert history</div>
     <table id="alerts"><tr><td class="mute">No alerts yet.</td></tr></table></div>
 </main>
-<script>
+<script nonce="{{ csp_nonce }}">
 const CSRF = {{ csrf|tojson }};
 const $ = id => document.getElementById(id);
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
@@ -74,8 +74,16 @@ async function refresh(){
     series = await getJSON("/api/readings?hours=24"); drawChart();
     const a = await getJSON("/api/alerts");
     if(a && a.alerts.length){
-      $("alerts").innerHTML = a.alerts.map(x=>"<tr><td class='mute' style='white-space:nowrap'>"+new Date(x.at*1000).toLocaleString()
-        +"</td><td><b>"+x.kind+"</b></td><td>"+x.message.replace(/</g,"&lt;")+"</td></tr>").join("");
+      // Built from DOM nodes + textContent, so alert text can never be interpreted as markup.
+      $("alerts").replaceChildren(...a.alerts.map(x=>{
+        const tr = document.createElement("tr");
+        const when = tr.insertCell(), kind = tr.insertCell(), msg = tr.insertCell();
+        when.className = "mute"; when.style.whiteSpace = "nowrap";
+        when.textContent = new Date(x.at*1000).toLocaleString();
+        const b = document.createElement("b"); b.textContent = x.kind; kind.appendChild(b);
+        msg.textContent = x.message;
+        return tr;
+      }));
     }
   }catch(e){ console.error(e); }
 }

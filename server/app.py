@@ -33,6 +33,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_THRESHOLD = 30.0
 THRESH_MIN, THRESH_MAX = 15.0, 50.0
 TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+CLOCK_SKEW_S = 600            # a live reading's timestamp must be within this of the server clock
+RECENT_BUFFERED_S = 600       # a buffered reading this fresh still counts as "now" for alerts
+MAX_BUFFERED_AGE_S = 48 * 3600  # the device queue holds ~12 h; anything older is bogus
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS readings (
@@ -91,6 +94,16 @@ def utc_epoch(ts):
     return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
 
 
+def make_private(path):
+    """Owner-only database files. SQLite gives -wal/-shm the main file's mode, so creating the
+    main file as 0600 covers new databases; chmod fixes ones created by older versions."""
+    if not os.path.exists(path):
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+    for p in (path, path + "-wal", path + "-shm"):
+        if os.path.exists(p):
+            os.chmod(p, 0o600)
+
+
 def connect(path):
     db = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
     db.row_factory = sqlite3.Row
@@ -115,7 +128,7 @@ def default_push(url, title, message, priority, tags):
 # ------------------------------------------------------------------ factory
 def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
                ntfy_server=None, clock=None, push=None, silence_s=None,
-               renotify_s=None, rate_per_min=None, secret_key=None):
+               renotify_s=None, rate_per_min=None, secret_key=None, secure_cookies=None):
     app = Flask(__name__, template_folder=os.path.join(HERE, "templates"))
     env = os.environ.get
     ctx = SimpleNamespace(
@@ -123,7 +136,9 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
         clock=clock or time.time,
         silence_s=silence_s if silence_s is not None else int(env("GUARD_SILENCE_S", 300)),
         renotify_s=renotify_s if renotify_s is not None else int(env("GUARD_RENOTIFY_S", 900)),
-        rate=rate_per_min if rate_per_min is not None else int(env("GUARD_RATE", 600)),
+        # Rejected /ingest requests allowed per IP per minute. Only rejections count, so a device
+        # draining a long offline backlog (several valid posts per second) is never throttled.
+        rate=rate_per_min if rate_per_min is not None else int(env("GUARD_RATE", 120)),
         ntfy_topic=ntfy_topic if ntfy_topic is not None else env("NTFY_TOPIC", ""),
         ntfy_server=(ntfy_server or env("NTFY_SERVER", "https://ntfy.sh")).rstrip("/"),
         push=push, generated_password=None, windows=defaultdict(deque), fails=defaultdict(deque),
@@ -132,9 +147,22 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
     app.ctx = ctx
     app.config["MAX_CONTENT_LENGTH"] = 4096
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-    app.config["SECRET_KEY"] = secret_key or env("GUARD_SECRET_KEY") or secrets.token_hex(32)
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    # Secure cookies are the safe default. For local HTTP-only classroom testing,
+    # explicitly set GUARD_COOKIE_SECURE=0; do not use that on an exposed server.
+    # (main() turns it off automatically when the server runs without --cert/--key.)
+    if secure_cookies is None:
+        secure_cookies = env("GUARD_COOKIE_SECURE", "1").lower() not in ("0", "false", "no")
+    app.config["SESSION_COOKIE_SECURE"] = secure_cookies
+    app.config["PERMANENT_SESSION_LIFETIME"] = 60 * 60 * 8
+    configured_secret = secret_key or env("GUARD_SECRET_KEY")
+    if configured_secret and len(configured_secret) < 32:
+        raise ValueError("GUARD_SECRET_KEY must be at least 32 characters.")
+    app.config["SECRET_KEY"] = configured_secret or secrets.token_hex(32)
 
     pw = password or env("GUARD_PASSWORD")
+    if password is None and pw and len(pw) < 12:
+        raise ValueError("GUARD_PASSWORD must be at least 12 characters.")
     if not pw:
         pw = secrets.token_urlsafe(9)
         ctx.generated_password = pw
@@ -148,6 +176,7 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
         ctx.devices = {}
         print("WARNING: %s not found. Run setup_device.py first." % dev_file)
 
+    make_private(ctx.db_path)
     boot = connect(ctx.db_path)
     boot.executescript(SCHEMA)
     boot.close()
@@ -203,7 +232,7 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
             default_push(url, title, message, priority, tags)
 
     def evaluate_live(d, device_id, r, threshold):
-        """Called for a live (not buffered) accepted reading."""
+        """Called for a live accepted reading, or a recent buffered one that is the newest we hold."""
         st = d.execute("SELECT * FROM device_state WHERE device_id=?", (device_id,)).fetchone()
         t = now()
         over = bool(r["alert"]) or r["temp_c"] > threshold
@@ -229,7 +258,7 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
         rows = d.execute("SELECT * FROM device_state WHERE silent_notified=0").fetchall()
         fired = []
         for st in rows:
-            if t - st["last_seen"] > ctx.silence_s:
+            if st["last_seen"] > 0 and t - st["last_seen"] > ctx.silence_s:
                 send_push(d, st["device_id"], "silent", "Guard stopped reporting",
                           "%s has been silent for over %d min. Local alarm may still work; check Wi-Fi/power."
                           % (st["device_id"], ctx.silence_s // 60), 4, "warning,electric_plug")
@@ -255,7 +284,7 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
         def num(k):
             v = body.get(k)
             return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-        if not isinstance(body.get("device_id"), str) or not 1 <= len(body["device_id"]) <= 32:
+        if not isinstance(body.get("device_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", body["device_id"]):
             return "bad device_id"
         if not isinstance(body.get("seq"), int) or isinstance(body["seq"], bool) or body["seq"] < 0:
             return "bad seq"
@@ -263,66 +292,88 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
             return "bad ts"
         if not num("temp_c") or not -40 <= body["temp_c"] <= 85:
             return "bad temp_c"
-        if not num("threshold_c"):
+        if not num("threshold_c") or not THRESH_MIN <= body["threshold_c"] <= THRESH_MAX:
             return "bad threshold_c"
         if not isinstance(body.get("alert"), bool) or not isinstance(body.get("buffered"), bool):
             return "bad flags"
         if not isinstance(body.get("fw"), str) or len(body["fw"]) > 16 or "|" in body["fw"]:
             return "bad fw"
-        if not isinstance(body.get("sig"), str) or len(body["sig"]) > 64:
+        if not isinstance(body.get("sig"), str) or len(body["sig"]) != 44:
             return "bad sig"
+        try:
+            datetime.strptime(body["ts"], "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return "bad ts"
         return None
 
     @app.post("/ingest")
     def ingest():
         d = db()
         remote = request.remote_addr or "?"
-        if not rate_ok(remote, ctx.windows, ctx.rate):
+        if not rate_ok(remote, ctx.windows, ctx.rate, record=False):
             log_request(d, None, None, "rejected", "rate limited")
             return jsonify(error="rate limited"), 429
-        body = request.get_json(force=True, silent=True)
+
+        def reject(device_id, seq, reason, code, error):
+            rate_ok(remote, ctx.windows, ctx.rate, record=True)   # only rejections count toward the limit
+            log_request(d, device_id, seq, "rejected", reason)
+            return jsonify(error=error), code
+
+        if not request.is_json:
+            return reject(None, None, "content type is not JSON", 400, "content type must be application/json")
+        body = request.get_json(silent=True)
         err = validate(body)
         if err:
-            log_request(d, None, None, "rejected", err)
-            return jsonify(error=err), 400
+            return reject(None, None, err, 400, err)
         device_id, seq = body["device_id"], body["seq"]
         secret = ctx.devices.get(device_id)
         # Same answer for unknown device and bad signature: no oracle for guessing IDs.
         if secret is None:
-            log_request(d, device_id, seq, "rejected", "unknown device")
-            return jsonify(error="unauthorized"), 401
+            return reject(device_id, seq, "unknown device", 401, "unauthorized")
         if not hmac.compare_digest(sign(secret, canonical(body)), body["sig"]):
-            log_request(d, device_id, seq, "rejected", "bad signature")
-            return jsonify(error="unauthorized"), 401
+            return reject(device_id, seq, "bad signature", 401, "unauthorized")
         ts_epoch = utc_epoch(body["ts"])
         t = now()
-        if not body["buffered"] and abs(t - ts_epoch) > 600:
-            log_request(d, device_id, seq, "rejected", "stale or future timestamp on live reading")
-            return jsonify(error="timestamp out of range"), 400
+        if not body["buffered"] and abs(t - ts_epoch) > CLOCK_SKEW_S:
+            return reject(device_id, seq, "stale or future timestamp on live reading", 400, "timestamp out of range")
+        # A future-dated buffered reading would pin the dashboard to it and hide real readings;
+        # one older than the device can even hold is not genuine history.
+        if body["buffered"] and ts_epoch - t > CLOCK_SKEW_S:
+            return reject(device_id, seq, "future timestamp on buffered reading", 400,
+                          "buffered timestamp out of range")
+        if body["buffered"] and t - ts_epoch > MAX_BUFFERED_AGE_S:
+            return reject(device_id, seq, "buffered reading older than 48 h", 400,
+                          "buffered timestamp out of range")
 
         d.execute("BEGIN IMMEDIATE")
         try:
             st = d.execute("SELECT last_seq FROM device_state WHERE device_id=?", (device_id,)).fetchone()
             if st and seq <= st["last_seq"]:
                 d.execute("ROLLBACK")
-                log_request(d, device_id, seq, "rejected", "replay or duplicate seq")
-                return jsonify(error="duplicate or replayed seq"), 409
+                return reject(device_id, seq, "replay or duplicate seq", 409, "duplicate or replayed seq")
             d.execute("INSERT INTO readings (device_id, seq, ts, ts_epoch, received_at, temp_c, threshold_c,"
                       " alert, buffered, fw) VALUES (?,?,?,?,?,?,?,?,?,?)",
                       (device_id, seq, body["ts"], ts_epoch, t, body["temp_c"], body["threshold_c"],
                        int(body["alert"]), int(body["buffered"]), body["fw"]))
-            cur = d.execute("SELECT last_ts FROM device_state WHERE device_id=?", (device_id,)).fetchone()
+            cur = d.execute("SELECT last_seq, last_ts FROM device_state WHERE device_id=?", (device_id,)).fetchone()
+            # Newer than (or as new as) the latest live reading we hold: used to decide whether a
+            # recent buffered reading may drive alerts without undoing a newer live state.
             newest = (cur is None) or (cur["last_ts"] is None) or body["ts"] >= cur["last_ts"]
             if cur is None:
                 d.execute("INSERT INTO device_state (device_id, last_seq, last_seen, last_ts, last_temp, last_alert)"
                           " VALUES (?,?,?,?,?,?)",
-                          (device_id, seq, t, body["ts"], body["temp_c"], int(body["alert"])))
-            elif newest:
+                          (device_id, seq, t if not body["buffered"] else 0,
+                           body["ts"] if not body["buffered"] else None,
+                           body["temp_c"] if not body["buffered"] else None,
+                           int(body["alert"]) if not body["buffered"] else 0))
+            elif body["buffered"]:
+                # Buffered replay advances anti-replay state only; it must not refresh
+                # last_seen or replace the current live reading.
+                d.execute("UPDATE device_state SET last_seq=? WHERE device_id=?", (seq, device_id))
+            else:
                 d.execute("UPDATE device_state SET last_seq=?, last_seen=?, last_ts=?, last_temp=?, last_alert=?"
                           " WHERE device_id=?",
                           (seq, t, body["ts"], body["temp_c"], int(body["alert"]), device_id))
-            else:
-                d.execute("UPDATE device_state SET last_seq=?, last_seen=? WHERE device_id=?", (seq, t, device_id))
             d.execute("COMMIT")
         except Exception:
             try:
@@ -332,7 +383,12 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
             raise
         log_request(d, device_id, seq, "accepted", "buffered" if body["buffered"] else "live")
         threshold = get_threshold(d)
-        if not body["buffered"]:   # replayed history must not trigger fresh alerts
+        # Live readings always drive alerts. While the device drains its offline queue, its current
+        # readings arrive as "buffered" too, so a buffered reading from the last 10 min that is newer
+        # than the latest live reading is alerted on: an overheat during an outage is pushed as soon
+        # as the backlog catches up. Older replayed history never triggers fresh alerts.
+        recent = body["buffered"] and newest and t - ts_epoch <= RECENT_BUFFERED_S
+        if not body["buffered"] or recent:
             evaluate_live(d, device_id, body, threshold)
         return jsonify(status="ok", seq=seq, threshold_c=threshold,
                        sig=sign(secret, response_message(device_id, seq, threshold)))
@@ -407,7 +463,13 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
     @app.get("/api/readings")
     @login_required(api=True)
     def api_readings():
-        hours = min(max(float(request.args.get("hours", 24)), 0.1), 72)
+        try:
+            hours = float(request.args.get("hours", 24))
+        except (TypeError, ValueError):
+            return jsonify(error="hours must be a number"), 400
+        if not math.isfinite(hours):
+            return jsonify(error="hours must be finite"), 400
+        hours = min(max(hours, 0.1), 72)
         device = pick_device()
         rows = db().execute("SELECT ts_epoch, temp_c, alert, buffered FROM readings"
                             " WHERE device_id=? AND ts_epoch>? ORDER BY ts_epoch", (device, now() - hours * 3600)).fetchall()
@@ -441,6 +503,28 @@ def create_app(db_path=None, devices_path=None, password=None, ntfy_topic=None,
     def healthz():
         return "ok"
 
+    # ---------------------------------------------------- security headers
+    @app.context_processor
+    def inject_nonce():
+        # Per-response nonce: only the page's own inline <script> may run (CSP below).
+        if "csp_nonce" not in g:
+            g.csp_nonce = secrets.token_urlsafe(16)
+        return {"csp_nonce": g.csp_nonce}
+
+    @app.after_request
+    def add_security_headers(response):
+        script = "'nonce-%s'" % g.csp_nonce if "csp_nonce" in g else "'none'"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; script-src %s; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" % script)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if request.path == "/" or request.path.startswith("/api/") or request.path == "/login":
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     return app
 
 
@@ -451,9 +535,13 @@ def main():
     ap.add_argument("--cert")
     ap.add_argument("--key")
     args = ap.parse_args()
+    if bool(args.cert) != bool(args.key):
+        ap.error("--cert and --key must be supplied together")
     app = create_app()
+    if "GUARD_COOKIE_SECURE" not in os.environ:
+        app.config["SESSION_COOKIE_SECURE"] = bool(args.cert and args.key)   # Secure flag only works over HTTPS
     app.start_monitor()
-    scheme = "https" if args.cert else "http"
+    scheme = "https" if args.cert and args.key else "http"
     if app.ctx.generated_password:
         print("Dashboard password (set GUARD_PASSWORD to choose your own): %s" % app.ctx.generated_password)
     print("Dashboard: %s://<this-computer>:%d/   Devices: %s" % (scheme, args.port, ", ".join(app.ctx.devices) or "none"))
