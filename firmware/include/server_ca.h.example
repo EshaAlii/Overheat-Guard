@@ -2,7 +2,8 @@
 //   1. Copy this file to server_ca.h (same folder).
 //   2. Paste the PEM of the CA that signed your server certificate between the quotes below.
 //   3. Use an https:// server URL when provisioning.
-// Without server_ca.h the firmware still encrypts but does NOT verify the server (setInsecure()).
+// Without server_ca.h the firmware refuses https:// URLs (it never calls setInsecure()); http:// to a
+// private LAN address still works.
 #pragma once
 static const char SERVER_CA_PEM[] = R"PEM(
 -----BEGIN CERTIFICATE-----
