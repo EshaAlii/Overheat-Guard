@@ -37,7 +37,7 @@
     <div class="card"><div class="label">Alert threshold</div><div class="mid" id="thr">--</div>
       <form class="thr" id="thrForm"><input id="thrIn" type="number" step="0.5" required>
         <button type="submit">Set</button></form><div id="msg" class="mute"></div></div>
-    <div class="card"><div class="label">Last seen</div><div class="mid" id="seen">--</div>
+    <div class="card"><div class="label">Device <span class="pill mute" id="online">OFFLINE</span></div><div class="mid" id="seen">--</div>
       <div class="mute" id="meta" style="font-size:13px;margin-top:6px"></div></div>
   </div>
   <div class="card"><div class="label">Last 24 hours</div><canvas id="chart"></canvas></div>
@@ -54,23 +54,35 @@ function ago(s){ if(s<90) return Math.round(s)+" s ago"; if(s<5400) return Math.
 
 async function getJSON(u){ const r = await fetch(u); if(r.status===401){ location.href="/login"; return null; } return r.json(); }
 
+// The device reports every ~3 s, so it counts as online for 15 s after its last report
+// (the server's own 5-minute "silent" alert is separate and slower).
+const ONLINE_S = 15;
+
 async function refresh(){
   try{
     state = await getJSON("/api/state"); if(!state) return;
+    const live = state.has_data && state.last_seen_age_s <= ONLINE_S;
+    const ol = $("online"); ol.textContent = live ? "ONLINE" : "OFFLINE"; ol.className = "pill " + (live ? "ok" : "off");
     $("thr").textContent = state.threshold_c.toFixed(1)+" °C";
     if(document.activeElement !== $("thrIn")) $("thrIn").value = state.threshold_c;
     $("thrIn").min = state.threshold_min; $("thrIn").max = state.threshold_max;
     const st = $("status");
     if(!state.has_data){ $("temp").textContent="--"; st.textContent="WAITING FOR DATA"; st.className="pill mute"; }
     else{
-      $("temp").textContent = state.temp_c.toFixed(1)+" °C";
+      $("temp").textContent = state.temp_c.toFixed(1)+" °C";   // same value and rounding the OLED shows
+      $("temp").style.opacity = live ? "1" : "0.45";           // dim a stale value so it never looks live
       $("seen").textContent = ago(state.last_seen_age_s);
       $("meta").textContent = "Device "+state.device_id+" · seq "+state.seq+" · "+state.count_24h+" readings in 24 h";
-      if(!state.online){ st.textContent="OFFLINE"; st.className="pill off"; }
+      if(!live){ st.textContent="OFFLINE (last known)"; st.className="pill off"; }
       else if(state.alert){ st.textContent="OVERHEAT"; st.className="pill warn"; }
       else if(state.temp_c >= state.threshold_c - 2){ st.textContent="WARNING"; st.className="pill off"; }
       else { st.textContent="NORMAL"; st.className="pill ok"; }
     }
+  }catch(e){ console.error(e); }
+}
+
+async function refreshLists(){
+  try{
     series = await getJSON("/api/readings?hours=24"); drawChart();
     const a = await getJSON("/api/alerts");
     if(a && a.alerts.length){
@@ -121,9 +133,9 @@ $("thrForm").addEventListener("submit", async e=>{
   const r = await fetch("/api/threshold",{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":CSRF},
     body:JSON.stringify({threshold_c:parseFloat($("thrIn").value)})});
   const j = await r.json();
-  $("msg").textContent = r.ok ? "Saved. The device picks it up on its next report (within about 30 s)." : (j.error||"Error");
+  $("msg").textContent = r.ok ? "Saved. The device picks it up on its next report (within about 3 s)." : (j.error||"Error");
   $("msg").className = r.ok ? "ok" : "warn"; refresh();
 });
 window.addEventListener("resize", drawChart);
-refresh(); setInterval(refresh, 2000);
+refresh(); refreshLists(); setInterval(refresh, 1000); setInterval(refreshLists, 10000);
 </script></body></html>
