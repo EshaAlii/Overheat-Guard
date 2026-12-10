@@ -55,7 +55,7 @@ constexpr uint32_t MUTE_MS        = 10UL * 60UL * 1000UL;
 constexpr uint32_t BUZZ_BURST_MS  = 6000;      // buzzer beeps this long when the threshold is crossed, then stops
                                                // (red LED + OLED "DANGER!" stay on; the phone push is the lasting alert)
 constexpr uint32_t WIFI_RETRY_MS  = 20000;
-constexpr uint32_t WIFI_REBOOT_MS = 15UL * 60UL * 1000UL;  // last-resort recovery if Wi-Fi never returns
+constexpr uint32_t WIFI_REBOOT_MS = 6UL * 60UL * 60UL * 1000UL;  // last-resort recovery if Wi-Fi never returns; long enough that routine outages keep the clock and are backfilled from the queue
 constexpr uint32_t HTTP_TIMEOUT_MS = 4000;
 constexpr uint32_t SERVER_OK_WINDOW_MS = 60000;            // "Srv ok" on the OLED if a POST succeeded recently
 constexpr size_t   QUEUE_MAX_BYTES = 1000000;              // ~12 h of readings at 10 s (about 230 B each)
@@ -525,7 +525,7 @@ void maintainWiFi() {
     WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
   }
   if (!up && wifiDownSince && millis() - wifiDownSince > WIFI_REBOOT_MS) {
-    Serial.println("Wi-Fi down for 15 min: rebooting to recover.");
+    Serial.println("Wi-Fi down for 6 h: rebooting to recover.");
     delay(100);
     ESP.restart();
   }
